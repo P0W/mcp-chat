@@ -2,6 +2,12 @@ import { Browser } from "@capacitor/browser";
 import { App } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import { Mcps } from "./db";
+import {
+  LOOPBACK_CALLBACK_PATH,
+  OAuthLoopback,
+  preferredLoopbackPort,
+  type OAuthLoopbackCallbackResult,
+} from "./oauthLoopback";
 import type {
   McpServerConfig,
   McpTool,
@@ -10,9 +16,16 @@ import type {
 
 const PROTOCOL_VERSION = "2025-06-18";
 const CLIENT_INFO = { name: "mcp-chat", version: "0.1.0" };
+const CUSTOM_SCHEME_REDIRECT_URI = "mcpchat://oauth-callback";
+const OAUTH_TIMEOUT_MS = 5 * 60_000;
+const BROWSER_CANCEL_GRACE_MS = 1_500;
 
 function isNative(): boolean {
   return Capacitor.isNativePlatform();
+}
+
+function hasNativeLoopback(): boolean {
+  return isNative() && Capacitor.isPluginAvailable("OAuthLoopback");
 }
 
 // In dev (localhost browser), route MCP calls through Vite proxy so the
@@ -29,10 +42,8 @@ function effectiveUrl(url: string): string {
   return url;
 }
 
-function redirectUri(): string {
-  return isNative()
-    ? "mcpchat://oauth-callback"
-    : `${location.origin}/oauth-callback`;
+function webRedirectUri(): string {
+  return `${location.origin}${LOOPBACK_CALLBACK_PATH}`;
 }
 
 interface Session {
@@ -55,6 +66,7 @@ async function rpc<T>(
   params?: unknown,
   notify = false,
   signal?: AbortSignal,
+  retriedAuth = false,
 ): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -79,9 +91,9 @@ async function rpc<T>(
     ...(signal ? { signal } : {}),
   });
 
-  if (res.status === 401 && cfg.auth === "oauth") {
-    await runOAuth(cfg);
-    return rpc<T>(cfg, s, method, params, notify, signal);
+  if (res.status === 401 && cfg.auth === "oauth" && !retriedAuth) {
+    cfg.oauth = await runOAuth(cfg, { forceReauth: true });
+    return rpc<T>(cfg, s, method, params, notify, signal, true);
   }
   if (!res.ok) throw new Error(`MCP ${res.status}: ${await res.text()}`);
 
@@ -210,73 +222,164 @@ export function disconnect(serverId: string) {
 
 // ---------------- OAuth (PKCE + DCR) ----------------
 
-async function runOAuth(cfg: McpServerConfig): Promise<void> {
-  const state = cfg.oauth ?? {};
+const inFlightOAuth = new Map<string, Promise<OAuthState>>();
+let interactiveOAuthQueue: Promise<void> = Promise.resolve();
+
+function runOAuth(
+  cfg: McpServerConfig,
+  opts: { forceReauth?: boolean } = {},
+): Promise<OAuthState> {
+  const existing = inFlightOAuth.get(cfg.id);
+  if (existing) {
+    return existing.then((fresh) => {
+      const copy: OAuthState = { ...fresh };
+      cfg.oauth = copy;
+      return copy;
+    });
+  }
+
+  const task = runOAuthInternal(cfg, opts).finally(() => {
+    inFlightOAuth.delete(cfg.id);
+  });
+  inFlightOAuth.set(cfg.id, task);
+  return task;
+}
+
+function enqueueInteractiveOAuth<T>(fn: () => Promise<T>): Promise<T> {
+  const next = interactiveOAuthQueue.then(fn, fn);
+  interactiveOAuthQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+async function persistOAuthState(
+  cfg: McpServerConfig,
+  state: OAuthState,
+): Promise<OAuthState> {
+  const snapshot: OAuthState = { ...state };
+  cfg.oauth = snapshot;
+  await Mcps.update(cfg.id, (cur) => ({ ...cur, oauth: snapshot }));
+  return snapshot;
+}
+
+async function runOAuthInternal(
+  cfg: McpServerConfig,
+  opts: { forceReauth?: boolean } = {},
+): Promise<OAuthState> {
+  const state: OAuthState = { ...(cfg.oauth ?? {}) };
   if (!state.authorizationEndpoint || !state.tokenEndpoint) {
     await discover(cfg, state);
   }
-  if (!state.clientId && state.registrationEndpoint) {
-    await registerClient(state);
-  }
-  if (!state.clientId)
-    throw new Error("OAuth: no client_id and registration not supported");
 
   if (
+    !opts.forceReauth &&
     state.accessToken &&
     state.expiresAt &&
     Date.now() < state.expiresAt - 60_000
   ) {
-    cfg.oauth = state;
-    await Mcps.put(cfg);
-    return;
+    return persistOAuthState(cfg, state);
   }
-  if (state.refreshToken) {
+
+  if (opts.forceReauth) {
+    delete state.accessToken;
+    delete state.expiresAt;
+    await persistOAuthState(cfg, state);
+  }
+
+  if (state.refreshToken && state.clientId) {
     try {
       await refresh(state);
-      cfg.oauth = state;
-      await Mcps.put(cfg);
-      return;
+      return persistOAuthState(cfg, state);
     } catch {
+      delete state.refreshToken;
+      await persistOAuthState(cfg, state);
       /* fall through to interactive */
     }
   }
 
-  const { verifier, challenge } = await pkce();
-  const csrf = randomString(16);
-  const url = new URL(state.authorizationEndpoint!);
-  url.searchParams.set("response_type", "code");
-  url.searchParams.set("client_id", state.clientId!);
-  url.searchParams.set("redirect_uri", redirectUri());
-  url.searchParams.set("code_challenge", challenge);
-  url.searchParams.set("code_challenge_method", "S256");
-  url.searchParams.set("state", csrf);
-  url.searchParams.set("resource", cfg.url);
-  if (state.scope) url.searchParams.set("scope", state.scope);
+  return enqueueInteractiveOAuth(async () => {
+    const csrf = randomString(16);
+    let activeRedirectUri: string;
+    let loopbackSessionId: string | null = null;
+    if (hasNativeLoopback()) {
+      const started = await OAuthLoopback.start({
+        preferredPort: preferredLoopbackPort(state.registeredRedirectUri),
+        path: LOOPBACK_CALLBACK_PATH,
+        expectedState: csrf,
+      });
+      activeRedirectUri = started.redirectUri;
+      loopbackSessionId = started.sessionId;
+    } else if (isNative()) {
+      activeRedirectUri = CUSTOM_SCHEME_REDIRECT_URI;
+    } else {
+      activeRedirectUri = webRedirectUri();
+    }
 
-  const code = await openAndAwaitCode(url.toString(), csrf);
+    try {
+      const needsRegistration =
+        !state.clientId || state.registeredRedirectUri !== activeRedirectUri;
+      if (needsRegistration && !state.registrationEndpoint) {
+        await discover(cfg, state);
+      }
+      if (needsRegistration && state.registrationEndpoint) {
+        await registerClient(state, activeRedirectUri);
+        await persistOAuthState(cfg, state);
+      }
+      if (!state.clientId) {
+        throw new Error("OAuth: no client_id and registration not supported");
+      }
 
-  const body = new URLSearchParams({
-    grant_type: "authorization_code",
-    code,
-    redirect_uri: redirectUri(),
-    client_id: state.clientId!,
-    code_verifier: verifier,
+      const { verifier, challenge } = await pkce();
+      const url = new URL(state.authorizationEndpoint!);
+      url.searchParams.set("response_type", "code");
+      url.searchParams.set("client_id", state.clientId);
+      url.searchParams.set("redirect_uri", activeRedirectUri);
+      url.searchParams.set("code_challenge", challenge);
+      url.searchParams.set("code_challenge_method", "S256");
+      url.searchParams.set("state", csrf);
+      url.searchParams.set("resource", cfg.url);
+      if (state.scope) url.searchParams.set("scope", state.scope);
+
+      const code = await openAndAwaitCode(
+        url.toString(),
+        csrf,
+        activeRedirectUri,
+        loopbackSessionId,
+      );
+
+      const body = new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: activeRedirectUri,
+        client_id: state.clientId,
+        code_verifier: verifier,
+      });
+      if (state.clientSecret) body.set("client_secret", state.clientSecret);
+
+      const tokRes = await fetch(state.tokenEndpoint!, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body,
+      });
+      if (!tokRes.ok)
+        throw new Error(`OAuth token: ${tokRes.status} ${await tokRes.text()}`);
+      const tok = await tokRes.json();
+      state.accessToken = tok.access_token;
+      if (typeof tok.refresh_token === "string" && tok.refresh_token) {
+        state.refreshToken = tok.refresh_token;
+      }
+      state.expiresAt = Date.now() + (tok.expires_in ?? 3600) * 1000;
+      return persistOAuthState(cfg, state);
+    } finally {
+      if (loopbackSessionId !== null) {
+        await OAuthLoopback.stop({ sessionId: loopbackSessionId }).catch(
+          () => {},
+        );
+      }
+    }
   });
-  if (state.clientSecret) body.set("client_secret", state.clientSecret);
-
-  const tokRes = await fetch(state.tokenEndpoint!, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-  });
-  if (!tokRes.ok)
-    throw new Error(`OAuth token: ${tokRes.status} ${await tokRes.text()}`);
-  const tok = await tokRes.json();
-  state.accessToken = tok.access_token;
-  state.refreshToken = tok.refresh_token ?? state.refreshToken;
-  state.expiresAt = Date.now() + (tok.expires_in ?? 3600) * 1000;
-  cfg.oauth = state;
-  await Mcps.put(cfg);
 }
 
 async function discover(cfg: McpServerConfig, state: OAuthState) {
@@ -308,23 +411,33 @@ async function tryFetchJson(url: string): Promise<any | null> {
   }
 }
 
-async function registerClient(state: OAuthState) {
+async function registerClient(state: OAuthState, redirectUriValue: string) {
   const res = await fetch(state.registrationEndpoint!, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       client_name: "MCP Chat",
-      redirect_uris: [redirectUri()],
+      redirect_uris: [redirectUriValue],
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
-      application_type: "native",
+      application_type: isNative() ? "native" : "web",
     }),
   });
   if (!res.ok) throw new Error(`DCR ${res.status}: ${await res.text()}`);
   const j = await res.json();
+  if (typeof j.client_id !== "string" || !j.client_id) {
+    throw new Error("DCR: missing client_id in response");
+  }
   state.clientId = j.client_id;
-  state.clientSecret = j.client_secret;
+  if (typeof j.client_secret === "string" && j.client_secret) {
+    state.clientSecret = j.client_secret;
+  } else {
+    delete state.clientSecret;
+  }
+  // Drop any refresh token bound to a previous client_id.
+  delete state.refreshToken;
+  state.registeredRedirectUri = redirectUriValue;
 }
 
 async function refresh(state: OAuthState) {
@@ -346,40 +459,183 @@ async function refresh(state: OAuthState) {
   state.expiresAt = Date.now() + (t.expires_in ?? 3600) * 1000;
 }
 
+export function extractAuthCode(
+  params: OAuthLoopbackCallbackResult,
+  expectedState: string,
+): string {
+  if (params.state !== expectedState) {
+    throw new Error("CSRF state mismatch");
+  }
+  if (params.error) {
+    throw new Error(
+      params.errorDescription
+        ? `OAuth error: ${params.error} (${params.errorDescription})`
+        : `OAuth error: ${params.error}`,
+    );
+  }
+  if (!params.code) {
+    throw new Error("No code in callback");
+  }
+  return params.code;
+}
+
+export function matchesRedirectUri(
+  candidate: URL,
+  expectedRedirectUri: string,
+): boolean {
+  const expected = new URL(expectedRedirectUri);
+  return (
+    candidate.protocol === expected.protocol &&
+    candidate.host === expected.host &&
+    candidate.pathname === expected.pathname
+  );
+}
+
+function callbackParamsFromUrl(url: URL): OAuthLoopbackCallbackResult {
+  const code = url.searchParams.get("code");
+  const state = url.searchParams.get("state");
+  const error = url.searchParams.get("error");
+  const errorDescription = url.searchParams.get("error_description");
+  return {
+    ...(code !== null ? { code } : {}),
+    ...(state !== null ? { state } : {}),
+    ...(error !== null ? { error } : {}),
+    ...(errorDescription !== null ? { errorDescription } : {}),
+  };
+}
+
 async function openAndAwaitCode(
   authUrl: string,
   expectedState: string,
+  activeRedirectUri: string,
+  loopbackSessionId: string | null,
 ): Promise<string> {
+  if (loopbackSessionId !== null) {
+    return new Promise<string>((resolve, reject) => {
+      let settled = false;
+      let cancelTimer: ReturnType<typeof setTimeout> | null = null;
+      let browserFinishedHandle: { remove: () => Promise<void> } | null = null;
+
+      const cleanup = () => {
+        if (cancelTimer !== null) {
+          clearTimeout(cancelTimer);
+          cancelTimer = null;
+        }
+        if (browserFinishedHandle) {
+          void browserFinishedHandle.remove().catch(() => {});
+          browserFinishedHandle = null;
+        }
+      };
+
+      const done = (code: string) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(code);
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      // Start waiting on the native loopback server before opening the browser
+      // so an immediate redirect cannot race ahead of the listener.
+      OAuthLoopback.waitForCallback({
+        sessionId: loopbackSessionId,
+        timeoutMs: OAUTH_TIMEOUT_MS,
+      })
+        .then((params) => {
+          // Settle immediately (canceling the browserFinished grace timer)
+          // before closing the browser so a slow bridge close cannot race.
+          try {
+            const code = extractAuthCode(params, expectedState);
+            done(code);
+          } catch (e) {
+            fail(e as Error);
+          }
+          void Browser.close().catch(() => {});
+        })
+        .catch((e) => {
+          fail(e instanceof Error ? e : new Error(String(e)));
+        });
+
+      Browser.addListener("browserFinished", () => {
+        if (settled || cancelTimer !== null) return;
+        cancelTimer = setTimeout(() => {
+          fail(new Error("OAuth cancelled"));
+        }, BROWSER_CANCEL_GRACE_MS);
+      })
+        .then((h) => {
+          if (settled) {
+            void h.remove().catch(() => {});
+          } else {
+            browserFinishedHandle = h;
+          }
+        })
+        .catch(() => {});
+
+      Browser.open({ url: authUrl, presentationStyle: "popover" }).catch((e) =>
+        fail(e instanceof Error ? e : new Error(String(e))),
+      );
+    });
+  }
+
   if (isNative()) {
     return new Promise<string>((resolve, reject) => {
+      let settled = false;
       let handle: { remove: () => Promise<void> } | null = null;
-      const timeout = setTimeout(() => {
-        handle?.remove();
-        reject(new Error("OAuth timeout"));
-      }, 5 * 60_000);
 
-      App.addListener("appUrlOpen", async (event) => {
+      const cleanup = () => {
+        clearTimeout(timeout);
+        if (handle) {
+          void handle.remove().catch(() => {});
+          handle = null;
+        }
+      };
+
+      const done = (code: string) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(code);
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const timeout = setTimeout(() => {
+        fail(new Error("OAuth timeout"));
+      }, OAUTH_TIMEOUT_MS);
+
+      App.addListener("appUrlOpen", (event) => {
         try {
           const u = new URL(event.url);
-          if (!u.toString().startsWith("mcpchat://oauth-callback")) return;
-          const code = u.searchParams.get("code");
-          const state = u.searchParams.get("state");
-          if (!code) return reject(new Error("No code in callback"));
-          if (state !== expectedState)
-            return reject(new Error("CSRF state mismatch"));
-          clearTimeout(timeout);
-          handle?.remove();
-          await Browser.close();
-          resolve(code);
+          if (!matchesRedirectUri(u, activeRedirectUri)) return;
+          const code = extractAuthCode(callbackParamsFromUrl(u), expectedState);
+          done(code);
+          void Browser.close().catch(() => {});
         } catch (e) {
-          reject(e as Error);
+          fail(e as Error);
         }
-      }).then((h) => {
-        handle = h;
-      });
+      })
+        .then((h) => {
+          if (settled) {
+            void h.remove().catch(() => {});
+          } else {
+            handle = h;
+          }
+        })
+        .catch((e) => fail(e instanceof Error ? e : new Error(String(e))));
 
-      Browser.open({ url: authUrl, presentationStyle: "popover" }).catch(
-        reject,
+      Browser.open({ url: authUrl, presentationStyle: "popover" }).catch((e) =>
+        fail(e instanceof Error ? e : new Error(String(e))),
       );
     });
   }
@@ -395,16 +651,15 @@ async function openAndAwaitCode(
           return;
         }
         const href = popup.location.href;
-        if (href.startsWith(redirectUri())) {
-          const u = new URL(href);
-          const code = u.searchParams.get("code");
-          const state = u.searchParams.get("state");
+        const u = new URL(href);
+        if (matchesRedirectUri(u, activeRedirectUri)) {
           clearInterval(timer);
           popup.close();
-          if (!code) return reject(new Error("No code in callback"));
-          if (state !== expectedState)
-            return reject(new Error("CSRF state mismatch"));
-          resolve(code);
+          try {
+            resolve(extractAuthCode(callbackParamsFromUrl(u), expectedState));
+          } catch (e) {
+            reject(e as Error);
+          }
         }
       } catch {
         /* cross-origin until redirect lands */

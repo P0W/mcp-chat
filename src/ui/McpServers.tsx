@@ -47,6 +47,7 @@ export default function McpServers() {
   }
 
   async function remove(id: string) {
+    if (status[id]?.state === "connecting") return;
     if (!confirm("Delete this MCP server?")) return;
     disconnect(id);
     await Db.remove(id);
@@ -54,6 +55,7 @@ export default function McpServers() {
   }
 
   async function testConnect(s: McpServerConfig) {
+    if (status[s.id]?.state === "connecting") return;
     setStatus((m) => ({ ...m, [s.id]: { state: "connecting" } }));
     try {
       disconnect(s.id);
@@ -62,18 +64,20 @@ export default function McpServers() {
         ...m,
         [s.id]: { state: "ok", toolCount: tools.length },
       }));
-      // Persist (oauth state may have been updated)
-      await reload();
     } catch (e) {
       setStatus((m) => ({
         ...m,
         [s.id]: { state: "error", message: (e as Error).message },
       }));
+    } finally {
+      // Persist/sync (oauth state may have been updated even if auth failed)
+      await reload();
     }
   }
 
   async function toggleEnabled(s: McpServerConfig) {
-    await Db.put({ ...s, enabled: !s.enabled });
+    if (status[s.id]?.state === "connecting") return;
+    await Db.update(s.id, (cur) => ({ ...cur, enabled: !cur.enabled }));
     if (s.enabled) disconnect(s.id);
     await reload();
   }
@@ -95,16 +99,22 @@ export default function McpServers() {
           className="input"
           placeholder="https://example.com/mcp"
           value={editing.url}
-          onChange={(e) => setEditing({ ...editing, url: e.target.value })}
+          onChange={(e) => {
+            const { oauth: _oauth, ...rest } = editing;
+            setEditing({ ...rest, url: e.target.value });
+          }}
         />
 
         <label className="label">Auth</label>
         <select
           className="input"
           value={editing.auth}
-          onChange={(e) =>
-            setEditing({ ...editing, auth: e.target.value as McpAuthMode })
-          }
+          onChange={(e) => {
+            const nextAuth = e.target.value as McpAuthMode;
+            if (nextAuth === editing.auth) return;
+            const { oauth: _oauth, ...rest } = editing;
+            setEditing({ ...rest, auth: nextAuth });
+          }}
         >
           <option value="none">None</option>
           <option value="bearer">Bearer token</option>
@@ -161,6 +171,7 @@ export default function McpServers() {
 
       {list.map((s) => {
         const st = status[s.id] ?? { state: "idle" as const };
+        const busy = st.state === "connecting";
         return (
           <div key={s.id} className="card">
             <div className="flex items-start justify-between">
@@ -188,6 +199,7 @@ export default function McpServers() {
                 <input
                   type="checkbox"
                   checked={s.enabled}
+                  disabled={busy}
                   onChange={() => void toggleEnabled(s)}
                 />
                 on
@@ -195,7 +207,8 @@ export default function McpServers() {
             </div>
             <div className="flex gap-2 mt-2">
               <button
-                className="btn-ghost text-sm text-indigo-400"
+                className="btn-ghost text-sm text-indigo-400 disabled:opacity-50"
+                disabled={busy}
                 onClick={() => void testConnect(s)}
               >
                 {s.auth === "oauth" && !s.oauth?.accessToken
@@ -203,13 +216,15 @@ export default function McpServers() {
                   : "Test"}
               </button>
               <button
-                className="btn-ghost text-sm"
+                className="btn-ghost text-sm disabled:opacity-50"
+                disabled={busy}
                 onClick={() => setEditing(s)}
               >
                 Edit
               </button>
               <button
-                className="btn-ghost text-sm text-red-400 ml-auto"
+                className="btn-ghost text-sm text-red-400 ml-auto disabled:opacity-50"
+                disabled={busy}
                 onClick={() => void remove(s.id)}
               >
                 Delete

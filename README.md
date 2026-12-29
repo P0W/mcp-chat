@@ -168,11 +168,15 @@ Also make sure you are installing the `.apk` itself. GitHub Actions delivers
 the build artifact as a `.zip`; unzip it and install the `.apk` inside, or
 download the APK attached to a GitHub Release.
 
-### OAuth deep link
+### OAuth loopback callback & return deep link
 
-The app uses `mcpchat://oauth-callback` for OAuth redirects. After
-`npx cap add android`, add this intent filter inside the main activity in
-`android/app/src/main/AndroidManifest.xml`:
+On Android, OAuth uses an ephemeral HTTP loopback listener bound to
+`http://127.0.0.1:<port>/oauth-callback` (RFC 8252 §7.3, via the native
+`OAuthLoopback` Capacitor plugin) so strict OAuth 2.1 MCP servers like Zerodha
+Kite accept Dynamic Client Registration without custom URI schemes. Once the
+loopback server receives the authorization code, it redirects the browser to
+`mcpchat://oauth-callback?done=1` to return focus to the app. Keep this intent
+filter inside the main activity in `android/app/src/main/AndroidManifest.xml`:
 
 ```xml
 <intent-filter>

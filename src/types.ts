@@ -19,6 +19,7 @@ export type McpAuthMode = "none" | "bearer" | "oauth";
 export interface OAuthState {
   clientId?: string;
   clientSecret?: string;
+  registeredRedirectUri?: string;
   authorizationEndpoint?: string;
   tokenEndpoint?: string;
   registrationEndpoint?: string;
