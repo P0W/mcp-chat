@@ -206,6 +206,38 @@ describe("extractAuthCode", () => {
   });
 });
 
+describe("SSE responses", () => {
+  afterEach(() => {
+    disconnect("sse");
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["without the final blank line (CapacitorHttp)", "\n", ""],
+    ["with CRLF line endings", "\r\n", "\r\n\r\n"],
+  ])("reads an event %s", async (_name, eol, ending) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const req = JSON.parse(String(init?.body));
+        if (req.id === undefined) return new Response(null, { status: 202 });
+        const data = JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { tools: [{ name: "portfolio" }] },
+        });
+        return new Response(`event: message${eol}data: ${data}${ending}`, {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }),
+    );
+
+    const tools = await connect(kiteConfig({ id: "sse", auth: "none" }));
+
+    expect(tools.map((t) => t.name)).toEqual(["portfolio"]);
+  });
+});
+
 describe("native Android loopback OAuth flow", () => {
   beforeEach(() => {
     vi.clearAllMocks();

@@ -132,13 +132,16 @@ async function readSseResponse<T>(
     while (true) {
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const events = buf.split("\n\n");
-      buf = events.pop() ?? "";
+      // Aborting cancels the reader, which resolves the read as done.
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      buf += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const events = buf.split(/\r?\n\r?\n/);
+      // CapacitorHttp strips the body's final blank line on Android, so the
+      // last event must be read even when it is unterminated.
+      buf = done ? "" : (events.pop() ?? "");
       for (const evt of events) {
         const dataLines = evt
-          .split("\n")
+          .split(/\r?\n/)
           .filter((l) => l.startsWith("data:"))
           .map((l) => l.slice(5).trimStart());
         if (!dataLines.length) continue;
@@ -153,6 +156,7 @@ async function readSseResponse<T>(
           throw e;
         }
       }
+      if (done) break;
     }
   } finally {
     signal?.removeEventListener("abort", abort);
