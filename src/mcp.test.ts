@@ -51,6 +51,7 @@ vi.mock("./db", () => ({
 }));
 
 import {
+  cancelOAuth,
   connect,
   disconnect,
   extractAuthCode,
@@ -475,18 +476,23 @@ describe("native Android loopback OAuth flow", () => {
     expect(cfg.oauth?.clientId).toBe("dcr1.existing.client");
   });
 
-  it("rejects with OAuth cancelled when browserFinished fires and no callback arrives", async () => {
+  it("keeps the listener alive across a browser handoff until the native timeout", async () => {
     vi.useFakeTimers();
-    let onBrowserFinished: (() => void) | null = null;
+    const browserEvents: { finished?: () => void } = {};
+    let rejectCallback: ((reason: Error) => void) | null = null;
     let markBrowserOpened: (() => void) | null = null;
     const browserOpened = new Promise<void>((res) => {
       markBrowserOpened = res;
     });
 
-    mocks.loopbackWaitForCallback.mockReturnValue(new Promise(() => {}));
+    mocks.loopbackWaitForCallback.mockReturnValue(
+      new Promise((_resolve, reject) => {
+        rejectCallback = reject;
+      }),
+    );
     mocks.browserAddListener.mockImplementation(
       async (event: string, cb: () => void) => {
-        if (event === "browserFinished") onBrowserFinished = cb;
+        if (event === "browserFinished") browserEvents.finished = cb;
         return { remove: vi.fn(async () => {}) };
       },
     );
@@ -516,17 +522,19 @@ describe("native Android loopback OAuth flow", () => {
     });
 
     const promise = connect(cfg);
-    const rejection = expect(promise).rejects.toThrow("OAuth cancelled");
+    const rejection = expect(promise).rejects.toThrow("OAuth timeout");
     await browserOpened;
-    onBrowserFinished!();
+    browserEvents.finished?.();
     await vi.advanceTimersByTimeAsync(1_600);
+    expect(mocks.loopbackStop).not.toHaveBeenCalled();
+    rejectCallback!(new Error("OAuth timeout"));
     await rejection;
     expect(mocks.loopbackStop).toHaveBeenCalledWith({ sessionId: "1" });
   });
 
-  it("settles with valid code during browserFinished grace window even if Browser.close stalls", async () => {
+  it("accepts a callback after a login handoff longer than the old cancellation grace period", async () => {
     vi.useFakeTimers();
-    let onBrowserFinished: (() => void) | null = null;
+    const browserEvents: { finished?: () => void } = {};
     let resolveCallback: ((v: { code: string; state: string }) => void) | null =
       null;
     let markBrowserOpened: (() => void) | null = null;
@@ -544,7 +552,7 @@ describe("native Android loopback OAuth flow", () => {
     mocks.browserClose.mockReturnValue(new Promise(() => {}));
     mocks.browserAddListener.mockImplementation(
       async (event: string, cb: () => void) => {
-        if (event === "browserFinished") onBrowserFinished = cb;
+        if (event === "browserFinished") browserEvents.finished = cb;
         return { remove: vi.fn(async () => {}) };
       },
     );
@@ -575,13 +583,43 @@ describe("native Android loopback OAuth flow", () => {
 
     const promise = connect(cfg);
     await browserOpened;
-    // browserFinished fires first, arming the 1500ms grace timer
-    onBrowserFinished!();
-    await vi.advanceTimersByTimeAsync(500);
+    browserEvents.finished?.();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(mocks.loopbackStop).not.toHaveBeenCalled();
     resolveCallback!({ code: "timely-code", state: capturedState });
     await vi.advanceTimersByTimeAsync(2_000);
     await expect(promise).resolves.toHaveLength(1);
     expect(cfg.oauth?.accessToken).toBe("grace-jwt");
+  });
+
+  it("cancels an abandoned login, releases the queue, and allows a retry", async () => {
+    let opened = 0;
+    mocks.loopbackWaitForCallback.mockReturnValue(new Promise(() => {}));
+    mocks.browserOpen.mockImplementation(async () => {
+      opened++;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("unauthorized", { status: 401 })),
+    );
+    const cfg = kiteConfig({
+      oauth: {
+        clientId: "dcr1.existing",
+        registeredRedirectUri: `http://127.0.0.1:${DEFAULT_LOOPBACK_PORT}${LOOPBACK_CALLBACK_PATH}`,
+        authorizationEndpoint: "https://mcp.kite.trade/authorize",
+        tokenEndpoint: "https://mcp.kite.trade/token",
+      },
+    });
+
+    for (const attempt of [1, 2]) {
+      const rejection = expect(connect(cfg)).rejects.toThrow("OAuth cancelled");
+      await vi.waitFor(() => expect(opened).toBe(attempt));
+      cancelOAuth("kite");
+      await rejection;
+    }
+    await vi.waitFor(() =>
+      expect(mocks.loopbackStop).toHaveBeenCalledTimes(2),
+    );
   });
 
   it("falls back to custom scheme on native platforms without OAuthLoopback and ignores sibling paths", async () => {

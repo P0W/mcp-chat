@@ -187,6 +187,14 @@ filter inside the main activity in `android/app/src/main/AndroidManifest.xml`:
 </intent-filter>
 ```
 
+The loopback listener stays active through browser/app handoffs during login.
+Hiding or closing the Custom Tab does not cancel authorization, because Android
+can report the same browser event when opening a login app. To abandon a login,
+close the tab and tap **Cancel** on the MCP server, or tap **Authorize & test**
+again from a reopened MCP tab to restart it. If no callback arrives,
+authorization times out after five minutes; a browser launch failure stops the
+listener immediately.
+
 ## File map
 
 ```

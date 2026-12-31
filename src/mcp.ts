@@ -18,7 +18,6 @@ const PROTOCOL_VERSION = "2025-06-18";
 const CLIENT_INFO = { name: "mcp-chat", version: "0.1.0" };
 const CUSTOM_SCHEME_REDIRECT_URI = "mcpchat://oauth-callback";
 const OAUTH_TIMEOUT_MS = 5 * 60_000;
-const BROWSER_CANCEL_GRACE_MS = 1_500;
 
 function isNative(): boolean {
   return Capacitor.isNativePlatform();
@@ -92,7 +91,16 @@ async function rpc<T>(
   });
 
   if (res.status === 401 && cfg.auth === "oauth" && !retriedAuth) {
-    cfg.oauth = await runOAuth(cfg, { forceReauth: true });
+    // Stopping the chat turn also abandons a login it is waiting on.
+    const stop = () => cancelOAuth(cfg.id);
+    const login = runOAuth(cfg, { forceReauth: true });
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) stop();
+    try {
+      cfg.oauth = await login;
+    } finally {
+      signal?.removeEventListener("abort", stop);
+    }
     return rpc<T>(cfg, s, method, params, notify, signal, true);
   }
   if (!res.ok) throw new Error(`MCP ${res.status}: ${await res.text()}`);
@@ -217,13 +225,41 @@ export function listLoadedTools(serverId: string): McpTool[] {
 }
 
 export function disconnect(serverId: string) {
+  cancelOAuth(serverId);
   sessions.delete(serverId);
 }
 
 // ---------------- OAuth (PKCE + DCR) ----------------
 
-const inFlightOAuth = new Map<string, Promise<OAuthState>>();
+interface InFlightOAuth {
+  task: Promise<OAuthState>;
+  controller: AbortController;
+}
+
+const inFlightOAuth = new Map<string, InFlightOAuth>();
 let interactiveOAuthQueue: Promise<void> = Promise.resolve();
+
+export function cancelOAuth(serverId: string) {
+  const flight = inFlightOAuth.get(serverId);
+  if (!flight) return;
+  // Removed synchronously so an immediate retry starts a new login.
+  inFlightOAuth.delete(serverId);
+  flight.controller.abort(new Error("OAuth cancelled"));
+}
+
+/** Rejects as soon as the signal aborts, which also releases the login queue. */
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject);
+  });
+}
+
+function throwIfCancelled(signal: AbortSignal) {
+  if (signal.aborted) throw signal.reason;
+}
 
 function runOAuth(
   cfg: McpServerConfig,
@@ -231,17 +267,23 @@ function runOAuth(
 ): Promise<OAuthState> {
   const existing = inFlightOAuth.get(cfg.id);
   if (existing) {
-    return existing.then((fresh) => {
+    return existing.task.then((fresh) => {
       const copy: OAuthState = { ...fresh };
       cfg.oauth = copy;
       return copy;
     });
   }
 
-  const task = runOAuthInternal(cfg, opts).finally(() => {
-    inFlightOAuth.delete(cfg.id);
+  const controller = new AbortController();
+  const task = abortable(
+    runOAuthInternal(cfg, opts, controller.signal),
+    controller.signal,
+  ).finally(() => {
+    if (inFlightOAuth.get(cfg.id)?.controller === controller) {
+      inFlightOAuth.delete(cfg.id);
+    }
   });
-  inFlightOAuth.set(cfg.id, task);
+  inFlightOAuth.set(cfg.id, { task, controller });
   return task;
 }
 
@@ -266,7 +308,8 @@ async function persistOAuthState(
 
 async function runOAuthInternal(
   cfg: McpServerConfig,
-  opts: { forceReauth?: boolean } = {},
+  opts: { forceReauth?: boolean },
+  cancel: AbortSignal,
 ): Promise<OAuthState> {
   const state: OAuthState = { ...(cfg.oauth ?? {}) };
   if (!state.authorizationEndpoint || !state.tokenEndpoint) {
@@ -300,6 +343,7 @@ async function runOAuthInternal(
   }
 
   return enqueueInteractiveOAuth(async () => {
+    throwIfCancelled(cancel);
     const csrf = randomString(16);
     let activeRedirectUri: string;
     let loopbackSessionId: string | null = null;
@@ -342,11 +386,15 @@ async function runOAuthInternal(
       url.searchParams.set("resource", cfg.url);
       if (state.scope) url.searchParams.set("scope", state.scope);
 
-      const code = await openAndAwaitCode(
-        url.toString(),
-        csrf,
-        activeRedirectUri,
-        loopbackSessionId,
+      throwIfCancelled(cancel);
+      const code = await abortable(
+        openAndAwaitCode(
+          url.toString(),
+          csrf,
+          activeRedirectUri,
+          loopbackSessionId,
+        ),
+        cancel,
       );
 
       const body = new URLSearchParams({
@@ -513,31 +561,16 @@ async function openAndAwaitCode(
   if (loopbackSessionId !== null) {
     return new Promise<string>((resolve, reject) => {
       let settled = false;
-      let cancelTimer: ReturnType<typeof setTimeout> | null = null;
-      let browserFinishedHandle: { remove: () => Promise<void> } | null = null;
-
-      const cleanup = () => {
-        if (cancelTimer !== null) {
-          clearTimeout(cancelTimer);
-          cancelTimer = null;
-        }
-        if (browserFinishedHandle) {
-          void browserFinishedHandle.remove().catch(() => {});
-          browserFinishedHandle = null;
-        }
-      };
 
       const done = (code: string) => {
         if (settled) return;
         settled = true;
-        cleanup();
         resolve(code);
       };
 
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
-        cleanup();
         reject(err);
       };
 
@@ -548,8 +581,6 @@ async function openAndAwaitCode(
         timeoutMs: OAUTH_TIMEOUT_MS,
       })
         .then((params) => {
-          // Settle immediately (canceling the browserFinished grace timer)
-          // before closing the browser so a slow bridge close cannot race.
           try {
             const code = extractAuthCode(params, expectedState);
             done(code);
@@ -562,21 +593,8 @@ async function openAndAwaitCode(
           fail(e instanceof Error ? e : new Error(String(e)));
         });
 
-      Browser.addListener("browserFinished", () => {
-        if (settled || cancelTimer !== null) return;
-        cancelTimer = setTimeout(() => {
-          fail(new Error("OAuth cancelled"));
-        }, BROWSER_CANCEL_GRACE_MS);
-      })
-        .then((h) => {
-          if (settled) {
-            void h.remove().catch(() => {});
-          } else {
-            browserFinishedHandle = h;
-          }
-        })
-        .catch(() => {});
-
+      // Android can report browserFinished when login switches to another app.
+      // Only the native callback/timeout or an open failure ends this session.
       Browser.open({ url: authUrl, presentationStyle: "popover" }).catch((e) =>
         fail(e instanceof Error ? e : new Error(String(e))),
       );

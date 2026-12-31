@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Mcps as Db, uid } from "../db";
-import { connect, disconnect } from "../mcp";
+import { cancelOAuth, connect, disconnect } from "../mcp";
 import type { McpAuthMode, McpServerConfig } from "../types";
 
 const PRESETS: { name: string; url: string; auth: McpAuthMode }[] = [
@@ -206,6 +206,14 @@ export default function McpServers() {
               </label>
             </div>
             <div className="flex gap-2 mt-2">
+              {busy && s.auth === "oauth" && (
+                <button
+                  className="btn-ghost text-sm text-amber-400"
+                  onClick={() => cancelOAuth(s.id)}
+                >
+                  Cancel
+                </button>
+              )}
               <button
                 className="btn-ghost text-sm text-indigo-400 disabled:opacity-50"
                 disabled={busy}
